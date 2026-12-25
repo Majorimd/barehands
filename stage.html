@@ -209,7 +209,22 @@ SPDX-License-Identifier: AGPL-3.0-or-later
   .panel .close { width:30px; height:30px; border-radius:50%; text-align:center;
                   line-height:28px; border:1.5px solid rgba(111,229,214,0.65);
                   color:#8ff0e4; font-size:15px; }
-  .panel .body { flex:1; overflow:hidden; padding:14px 20px; }
+  .panel .body { flex:1; overflow:hidden; padding:14px 20px; position:relative; }
+  /* The dots-view toggle sits in the body, not the grip bar — the bar's
+     tap zone already means CLOSE (v3.8), so a control living there would
+     fight that rule instead of adding a new one. */
+  .viewToggle { position:absolute; top:10px; right:14px; z-index:2;
+                padding:6px 14px; border-radius:16px; font-size:13px;
+                letter-spacing:0.03em; color:#8ff0e4; cursor:pointer;
+                border:1.5px solid rgba(111,229,214,0.5);
+                background:rgba(10,30,26,0.55); }
+  .viewToggle:hover { color:#ecfffa; border-color:#8ff0e4; }
+  .dotsvg { width:100%; height:100%; display:block; }
+  .dot { fill:#8ff0e4; stroke:#0b0b0d; stroke-width:2px; cursor:pointer; }
+  .dot-g:hover .dot { fill:#ecfffa; }
+  .dot-string { stroke:#3a7a6a; stroke-width:1px; opacity:0.55; }
+  .dot-label { fill:#9aa0a6; font-size:11px; font-family:-apple-system,sans-serif;
+               pointer-events:none; }
   .panel .scroll { transition:none; font-size:14.5px; line-height:1.5; color:#dcf5ee; text-shadow:0 1px 3px rgba(3,18,16,0.55);
                    white-space:pre-wrap; font-family:-apple-system,sans-serif; }
   .panel .scroll b { color:#fff; } .panel .scroll .h { color:#8ff0e4; font-weight:700; }
@@ -1374,12 +1389,17 @@ function treeCounts(d, isProps) {
 }
 
 function spawnStage(cx = 0.30, cy = 0.45) {
-  // the default stage: EMPTY glass except THE RING (tap it and the
-  // configured orbs bloom). The clap passes 0.5 — the ring
-  // materializes center stage.
+  // the default stage: THE RING (tap it and the configured orbs
+  // bloom) plus the Mi Health IT logo, parked top-right at its
+  // natural size — the opening look for every reset: page load, "R",
+  // the clap, /cmd reset.
   items.forEach(killItem);
   const ring = makeRing();
   ring.x = innerWidth * cx; ring.y = innerHeight * cy;
+  const logo = makeImage("/media/misc/MiHealthIT-Logo-2026.png", "Mi Health IT");
+  logo.x = innerWidth * 0.88; logo.y = innerHeight * 0.14;
+  logo.el.style.opacity = "1";
+  items.push(logo);
 }
 
 // ---- THE BROWSER PANES (shelf v3): one pane per kind, an indented
@@ -1419,7 +1439,87 @@ function browserRowsHTML(tuples) {
     `<span class="btxt">${escT(t)}</span></div>`).join("");
 }
 
+// ---- the dots view (2026-12-20): every note in the orb as a poke-able
+// dot in a circle, a line between any two that link to each other
+// ([[wikilink]], resolved server-side in /tree). Mrs. Majorie's own
+// framing: "the dots and strings" she already knows from Obsidian's
+// graph view, brought onto the board itself. v1 on purpose: even
+// spacing, no physics/clustering — see [[Hands (barehands)]] for the
+// parked shape this grew from.
+function flattenNotes(tree) {
+  const out = [];
+  const walk = d => { d.dirs.forEach(walk); d.notes.forEach(n => out.push(n)); };
+  if (tree) walk(tree);
+  return out;
+}
+
+function dotLayout(notes, w, h) {
+  const cx = w / 2, cy = h / 2;
+  const r = Math.max(50, Math.min(w, h) / 2 - 36);
+  const n = notes.length || 1;
+  return notes.map((note, i) => {
+    const a = (i / n) * Math.PI * 2 - Math.PI / 2;
+    return { note, x: cx + r * Math.cos(a), y: cy + r * Math.sin(a) };
+  });
+}
+
+function dotTitle(t) {
+  t = String(t);
+  return t.length > 20 ? t.slice(0, 19) + "…" : t;
+}
+
+function dotsSVG(b) {
+  const box = b.body.parentElement;      // .body — the positioned box
+  const w = box.clientWidth || 520, h = box.clientHeight || 640;
+  const tree = b.bkind === "props" ? null : TREES[b.bkind];
+  const notes = flattenNotes(tree);
+  const pts = dotLayout(notes, w, h);
+  b.dotPts = pts;                        // kept for tap hit-testing
+  const byFile = new Map(pts.map(p => [p.note.file, p]));
+  const lines = [];
+  pts.forEach(p => (p.note.links || []).forEach(target => {
+    const other = byFile.get(target);
+    // one line per pair, not two (A->B and B->A both resolve here)
+    if (other && other !== p && p.note.file < other.note.file)
+      lines.push(`<line x1="${p.x.toFixed(1)}" y1="${p.y.toFixed(1)}" ` +
+                 `x2="${other.x.toFixed(1)}" y2="${other.y.toFixed(1)}" class="dot-string"/>`);
+  }));
+  const dots = pts.map((p, i) =>
+    `<g class="dot-g" data-i="${i}">` +
+    `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="7" class="dot"/>` +
+    `<text x="${p.x.toFixed(1)}" y="${(p.y + 20).toFixed(1)}" class="dot-label" ` +
+    `text-anchor="middle">${escT(dotTitle(p.note.title))}</text></g>`).join("");
+  return `<svg class="dotsvg" viewBox="0 0 ${w} ${h}">${lines.join("")}${dots}</svg>`;
+}
+
+function dotsTap(b, cur) {
+  const svg = b.body.querySelector(".dotsvg");
+  if (!svg) return;
+  const svgR = svg.getBoundingClientRect();   // viewBox == this box, 1:1, no scaling
+  for (const p of b.dotPts || []) {
+    const x = svgR.left + p.x, y = svgR.top + p.y;
+    if (Math.hypot(cur.x - x, cur.y - y) <= 22) {       // fat tap zone, not just the 7px dot
+      openPanel({ def: { file: p.note.file, title: p.note.title } });
+      (p.note.assets || []).forEach((a, k) => {
+        const src = "/media/" + String(a).replace(/^\/+/, "");
+        const it = isModelSrc(src) ? makeModel(src, p.note.title)
+                                   : makeImage(src, p.note.title);
+        it.x = Math.min(b.x + 480 + k * 36, innerWidth - 240);
+        it.y = Math.min(b.y + k * 36, innerHeight - 200);
+        it.anim = { k: "in", t: 0 }; it.el.style.opacity = "0.05";
+        items.push(it);
+      });
+      killItem(b);          // v3.3's rule: any selection closes the pane
+      return;
+    }
+  }
+}
+
 function browserRefresh(b) {
+  if (b.viewMode === "dots" && b.bkind !== "props") {
+    b.body.innerHTML = dotsSVG(b);
+    return;
+  }
   b.rows = browserRows(b);
   b.rowTuples = b.rows.map(r => [r.d, r.t, r.k, r.o || 0]);
   b.rowsV = (b.rowsV || 0) + 1;
@@ -1483,12 +1583,16 @@ function openBrowser(kind, ox, oy) {
       : ((CFG.orbs || [])[kind] || {}).title || "Notes").toUpperCase();
     const el = document.createElement("div");
     el.className = "panel browser";
+    // kind === "props" has no note graph to show as dots, so it never
+    // gets the toggle — list is its only view.
+    const toggleHTML = kind === "props" ? "" :
+      `<div class="viewToggle" data-act="toggle-view">⌾ dots</div>`;
     el.innerHTML = `<div class="bar"><h3>${escT(label)}</h3></div>` +
-                   `<div class="body"><div class="scroll"></div></div>`;
+                   `<div class="body">${toggleHTML}<div class="scroll"></div></div>`;
     BEHIND.appendChild(el);
-    const b = { el, id: UID++, type: "browser", bkind: kind,
+    const b = { el, id: UID++, type: "browser", bkind: kind, viewMode: "list",
       def: { title: label, file: "" },
-      expanded: new Set(), rows: [], rowTuples: [], rowsV: 0,
+      expanded: new Set(), rows: [], rowTuples: [], rowsV: 0, dotPts: [],
       x: browserX(ox), y: browserY(oy),
       scale: 1, vx: 0, vy: 0,
       grabbedBy: [], ox: 0, oy: 0, flying: false, stretch: null,
@@ -1564,11 +1668,16 @@ async function openPanel(card) {
   el.innerHTML = `<div class="bar"><h3>${escT(card.def.file.split("/").pop().replace(".md",""))}</h3></div>` +
                  `<div class="body"><div class="scroll">${renderNote(text)}</div></div>`;
   BEHIND.appendChild(el);
-  const p = { el, id: UID++, type: "panel", def: card.def, x: innerWidth * 0.5,
-              y: innerHeight * 0.44, scale: 1, vx: 0, vy: 0, grabbedBy: [],
+  const p = { el, id: UID++, type: "panel", def: card.def, x: card.x ?? innerWidth * 0.5,
+              y: card.y ?? innerHeight * 0.44, scale: 1, vx: 0, vy: 0, grabbedBy: [],
               ox: 0, oy: 0, flying: false, stretch: null, scrollY: 0,
               body: el.querySelector(".scroll") };
   items.push(p);
+  // the card that spawned this panel is superseded by it -- drop the card
+  // so its title text doesn't sit stacked in front of the note (2026-12-21).
+  const idx = items.indexOf(card);
+  if (idx !== -1) items.splice(idx, 1);
+  card.el.remove();
 }
 
 function toast(msg, ms = 2500) {
@@ -1697,6 +1806,96 @@ function dropCursor(i) {
   delete cursors[i];
 }
 
+// ---- POINTER INPUT (Mrs. Majorie's ask, 2026-12-21): tap = open/close,
+// drag = move or scroll, through ordinary mouse/touch/touchpad instead of
+// camera hand-tracking -- this machine's own touchscreen and touchpad are
+// both HID devices already present, no camera reading needed. Deliberately
+// kept OUT of the shared `cursors` dict: that dict is cleaned up every
+// camera frame (any id not in the current hand-landmark result gets
+// dropped), so a pointer id living in there would be deleted the instant
+// the camera ran its next tick. Reuses beginGrab/endGrab/hitTest exactly
+// as the camera path does, so tap-open, tap-close and tap-discrimination
+// all behave identically -- just skips the hold-to-rotate and two-hand
+// scale promotions, which a single pointer can't drive anyway.
+// Local input only: no server endpoint, no network involved -- this is
+// the browser tab reacting to hardware physically attached to this one
+// machine, same as any ordinary webpage's click handler would.
+const PTR_ID = "ptr";
+const ptrCur = { el: null, x: innerWidth / 2, y: innerHeight / 2,
+                 pinched: false, history: [], ox: 0, oy: 0, grabT: 0,
+                 probKill: false, ghost: false };
+function installPointerInput() {
+  let activePointerId = null;
+  function moveCurTo(x, y) {
+    ptrCur.x = x; ptrCur.y = y;
+    if (ptrCur.el) { ptrCur.el.style.left = x + "px"; ptrCur.el.style.top = y + "px"; }
+    ptrCur.history.push({ x, y, t: performance.now() });
+    if (ptrCur.history.length > 10) ptrCur.history.shift();
+  }
+  addEventListener("pointerdown", e => {
+    if (!e.isPrimary) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (activePointerId !== null) return;
+    activePointerId = e.pointerId;
+    if (!ptrCur.el) {
+      const el = document.createElement("div");
+      el.className = "cursor";
+      el.innerHTML = `<div class="dwell" style="--p:0"></div>`;
+      document.body.appendChild(el);
+      ptrCur.el = el;
+    }
+    ptrCur.history = [];
+    moveCurTo(e.clientX, e.clientY);
+    ptrCur.el.classList.add("pinched");
+    const c = hitTest(ptrCur);
+    if (c && c.grabbedBy.length < 2 && !c.grabbedBy.includes(PTR_ID)) {
+      e.preventDefault();
+      beginGrab(c, PTR_ID, ptrCur);
+    }
+  }, { passive: false });
+  addEventListener("pointermove", e => {
+    if (e.pointerId !== activePointerId) return;
+    e.preventDefault();
+    moveCurTo(e.clientX, e.clientY);
+    const held = items.find(k => k.grabbedBy.includes(PTR_ID));
+    if (!held) return;
+    if (held.mode === "move") {
+      held.x = ptrCur.x + held.ox; held.y = ptrCur.y + held.oy;
+    } else if (held.mode === "scroll") {
+      // mirrors the camera path's scroll + hold-to-move promotion
+      const box = held.body.parentElement.clientHeight;
+      const maxS = Math.max(0, held.body.offsetHeight - box + 40);
+      held.scrollY = Math.min(maxS, Math.max(0,
+        held.scroll0 - (ptrCur.y - held.grabY0) * 1.4));
+      held.body.style.transform = `translateY(${-held.scrollY}px)`;
+      const drift = Math.hypot(ptrCur.x - held.holdX, ptrCur.y - held.holdY);
+      if (drift > 80) {
+        held.holdX = ptrCur.x; held.holdY = ptrCur.y;
+        held.holdT = performance.now(); held.hch = 0;
+        held.scroll0 = held.scrollY; held.grabY0 = ptrCur.y;
+      } else {
+        const p = Math.min((performance.now() - held.holdT) / 1000, 1);
+        held.hch = p;
+        if (p >= 1) {
+          held.mode = "move";
+          held.ox = held.x - ptrCur.x; held.oy = held.y - ptrCur.y;
+          held.holdX = ptrCur.x; held.holdY = ptrCur.y;
+          held.holdT = performance.now(); held.hch = 0.6;
+        }
+      }
+    }
+  }, { passive: false });
+  function release(e) {
+    if (e.pointerId !== activePointerId) return;
+    activePointerId = null;
+    if (ptrCur.el) ptrCur.el.classList.remove("pinched");
+    const c = items.find(k => k.grabbedBy.includes(PTR_ID));
+    if (c) endGrab(c, PTR_ID, ptrCur);
+  }
+  addEventListener("pointerup", release);
+  addEventListener("pointercancel", release);
+}
+
 function hitTest(cur) {
   for (let i = items.length - 1; i >= 0; i--) {
     const c = items[i], r = c.el.getBoundingClientRect();
@@ -1796,12 +1995,28 @@ function endGrab(c, i, cur) {
     const h = cur.history;
     c.hch = 0;                          // hold-charge / movable glow ends
     // shelf v3: a quick, near-still release on a browser row = the TAP
-    // (folders unfold, notes open, props stage, widgets summon)
+    // (folders unfold, notes open, props stage, widgets summon). The
+    // dots-view toggle lives in the body (not the grip bar — that tap
+    // zone already means CLOSE), so it's checked first, here, same
+    // tap-zone as a row/dot.
     if (c.type === "browser" && c.mode === "scroll") {
       const bMs = performance.now() - (cur.grabT || 0);
       const bTrav = Math.hypot(cur.x - (c.tapX || cur.x),
                                cur.y - (c.tapY || cur.y));
-      if (bMs < 350 && bTrav < 24) browserTap(c, cur);
+      if (bMs < 350 && bTrav < 24) {
+        const toggleEl = c.el.querySelector(".viewToggle");
+        const tr = toggleEl && toggleEl.getBoundingClientRect();
+        if (tr && cur.x >= tr.left && cur.x <= tr.right &&
+            cur.y >= tr.top && cur.y <= tr.bottom) {
+          c.viewMode = c.viewMode === "dots" ? "list" : "dots";
+          toggleEl.textContent = c.viewMode === "dots" ? "☰ list" : "⌾ dots";
+          browserRefresh(c);
+        } else if (c.viewMode === "dots") {
+          dotsTap(c, cur);
+        } else {
+          browserTap(c, cur);
+        }
+      }
     }
     // v3.3/v3.8: a quick tap on the GRIP BAR closes — notes and
     // folder panes alike
@@ -2101,6 +2316,7 @@ async function boot() {
   document.getElementById("boot").remove();
   await loadTree();
   spawnStage();
+  installPointerInput();
   toast("barehands v1.0", 2000);  // build fingerprint
   let lastT = performance.now();
 

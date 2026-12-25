@@ -51,12 +51,44 @@ Your AI drives the ring by writing tiny files into ./state/ :
 Missing files are fine — the ring just idles.
 """
 import json
+import re
 import time
 import urllib.parse
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+
+# ---- note-graph parsing for the "dots" view (2026-12-20) ----------------
+# Best-effort, stdlib-only (no YAML lib assumed) — good enough to draw a
+# line between two notes and to know which images a note wants alongside
+# it, not a real frontmatter parser.
+_WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)")
+_FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.S)
+_ASSETS_INLINE_RE = re.compile(r"^assets:\s*\[(.*?)\]\s*$", re.M)
+_ASSETS_BLOCK_RE = re.compile(r"^assets:\s*$\n((?:^[ \t]*-[ \t]*.+$\n?)+)", re.M)
+_ASSETS_ITEM_RE = re.compile(r"^[ \t]*-[ \t]*(.+?)\s*$", re.M)
+
+
+def _parse_note_meta(text):
+    """[[wikilink]] targets (raw, unresolved) and a frontmatter `assets:`
+    list, pulled out of one note's raw text."""
+    links = [m.group(1).strip() for m in _WIKILINK_RE.finditer(text)
+             if m.group(1).strip()]
+    assets = []
+    fm = _FRONTMATTER_RE.match(text)
+    if fm:
+        block = fm.group(1)
+        im = _ASSETS_INLINE_RE.search(block)
+        if im:
+            assets = [a.strip().strip("\"'")
+                      for a in im.group(1).split(",") if a.strip()]
+        else:
+            bm = _ASSETS_BLOCK_RE.search(block)
+            if bm:
+                assets = [a.strip().strip("\"'")
+                          for a in _ASSETS_ITEM_RE.findall(bm.group(1))]
+    return links, assets
 
 
 def load_config():
@@ -238,6 +270,37 @@ class Handler(SimpleHTTPRequestHandler):
                 self._json({"name": "?", "notes": [], "dirs": []}, 404)
                 return
 
+            # First pass, whole orb: every note's lower-cased stem -> its
+            # file ref, so a [[wikilink]] in one note can be resolved to
+            # another note IN THIS ORB for the dots view's connecting
+            # lines. Same resolution rule Obsidian itself uses (match by
+            # name, folder-agnostic); a stem collision keeps the first
+            # file found, same simplification as Obsidian's own "first
+            # match wins" when a vault has two notes with the same name.
+            stem_to_file = {}
+            skip_dotparts = lambda p: any(
+                part.startswith(".") for part in p.relative_to(root).parts)
+            for p in sorted(root.rglob("*.md")):
+                if p.name == "CLAUDE.md" or skip_dotparts(p):
+                    continue
+                stem_to_file.setdefault(
+                    p.stem.lower(),
+                    f"{int(idx)}/{p.relative_to(root).as_posix()}")
+
+            def note_meta(p):
+                try:
+                    text = p.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    return [], []
+                targets, assets = _parse_note_meta(text)
+                links, seen = [], set()
+                for t in targets:
+                    ref = stem_to_file.get(t.lower())
+                    if ref and ref not in seen:
+                        seen.add(ref)
+                        links.append(ref)
+                return links, assets
+
             def walk(d):
                 out = {"name": d.name, "notes": [], "dirs": []}
                 for p in sorted(d.iterdir()):
@@ -250,9 +313,11 @@ class Handler(SimpleHTTPRequestHandler):
                     elif p.suffix == ".md" and p.name != "CLAUDE.md":
                         # note files travel as "<orb>/<relpath>" so /note
                         # knows which jail to resolve them against
+                        links, assets = note_meta(p)
                         out["notes"].append(
                             {"title": p.stem,
-                             "file": f"{int(idx)}/{p.relative_to(root).as_posix()}"})
+                             "file": f"{int(idx)}/{p.relative_to(root).as_posix()}",
+                             "links": links, "assets": assets})
                 return out
             try:
                 tree = walk(root)
